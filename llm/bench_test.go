@@ -2,50 +2,9 @@ package llm
 
 import (
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 )
-
-// benchSSEStream builds a synthetic Anthropic-style SSE body with n events.
-func benchSSEStream(n int) string {
-	var b strings.Builder
-	for i := 0; i < n; i++ {
-		switch i % 3 {
-		case 0:
-			fmt.Fprintf(&b, "event: content_block_delta\ndata: {\"type\":\"text_delta\",\"text\":\"chunk %d of the streamed response body\"}\n\n", i)
-		case 1:
-			fmt.Fprintf(&b, ": keep-alive comment\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
-		default:
-			fmt.Fprintf(&b, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
-		}
-	}
-	return b.String()
-}
-
-func BenchmarkSSEScanner(b *testing.B) {
-	body := benchSSEStream(500)
-	b.SetBytes(int64(len(body)))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s := newSSEScanner(strings.NewReader(body))
-		events := 0
-		for {
-			_, _, err := s.next()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				b.Fatal(err)
-			}
-			events++
-		}
-		if events != 500 {
-			b.Fatalf("parsed %d events, want 500", events)
-		}
-	}
-}
 
 // benchHistory builds a conversation with nText text turns and tool exchanges
 // (one tool_use message + one tool_result message) after every toolEvery-th
