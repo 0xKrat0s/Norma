@@ -230,6 +230,20 @@ type budgetTracker struct {
 	lastDeltaTokens      int
 }
 
+// setToolCtx publishes the tool-execution context. The run loop swaps it when
+// the wrap-up phase begins while tool goroutines may still be reading it, so
+// access is atomic rather than mutex-guarded (reads are on the hot tool path).
+func (l *loop) setToolCtx(c context.Context) { l.toolCtx.Store(&c) }
+
+// toolContext returns the current tool-execution context (ctx until setToolCtx
+// has run, which happens before any tool can start).
+func (l *loop) toolContext() context.Context {
+	if p := l.toolCtx.Load(); p != nil {
+		return *p
+	}
+	return l.ctx
+}
+
 type loop struct {
 	ctx context.Context
 	// toolCtx bounds tool execution with the run's MaxDuration deadline, so a tool
@@ -237,7 +251,8 @@ type loop struct {
 	// stays on ctx — streams are never cut mid-flight). Derived from ctx, so a parent
 	// cancellation (pause/kill/shutdown) still cancels it. Swapped to ctx once the
 	// wrap-up phase begins, so settlement tools run live, bounded only by settleMaxTurns.
-	toolCtx context.Context
+	// Atomic because the run loop swaps it while in-flight tool goroutines read it.
+	toolCtx atomic.Pointer[context.Context]
 	in      QueryInput
 	deps    QueryDeps
 	yield   func(Event, error) bool
@@ -392,11 +407,11 @@ func (l *loop) run() {
 	// budget is interrupted mid-flight (rather than the run only noticing at the next
 	// turn boundary, which a hung tool never reaches). On interrupt the loop enters the
 	// wrap-up phase on the live parent ctx instead of aborting — see the tools branch.
-	l.toolCtx = l.ctx
+	l.setToolCtx(l.ctx)
 	if l.in.MaxDuration > 0 {
-		var stopTool context.CancelFunc
-		l.toolCtx, stopTool = context.WithDeadline(l.ctx, l.startTime.Add(l.in.MaxDuration))
+		toolCtx, stopTool := context.WithDeadline(l.ctx, l.startTime.Add(l.in.MaxDuration))
 		defer stopTool()
+		l.setToolCtx(toolCtx)
 	}
 	iterations := 0
 	for {
@@ -547,7 +562,7 @@ func (l *loop) run() {
 				return
 			}
 			if l.beginSettlement(ReasonTimeout, &schemas) {
-				l.toolCtx = l.ctx // wrap-up tools run live, bounded only by settleMaxTurns
+				l.setToolCtx(l.ctx) // wrap-up tools run live, bounded only by settleMaxTurns
 				l.lastContinue = ContinueNextTurn
 				continue
 			}
