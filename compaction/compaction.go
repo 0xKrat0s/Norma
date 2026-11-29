@@ -16,8 +16,8 @@
 // context-collapse is disabled by default in claude-code. Thresholds are derived
 // from the model's context window (minus a summary reservation and a buffer),
 // with a predictive pre-request check. Token counts prefer the previous model
-// response's input_tokens and otherwise fall back to a 4/3-scaled per-block
-// length estimate.
+// response's input_tokens and otherwise fall back to a content-aware per-block
+// estimate (see EstimateTokens).
 package compaction
 
 import (
@@ -122,49 +122,19 @@ func (c *Compactor) predictiveOver(tok int) bool {
 // lastInputTokens > 0 (the total token size the previous model response
 // reported), it is preferred over local estimation — mirroring claude-code's
 // tokenCountWithEstimation. After a working-set mutation, callers pass 0 to force
-// a fresh per-block estimate.
+// a fresh per-block estimate. The old flat 4/3 scale is gone: EstimateTokens
+// now prices dense content at the same effective chars/3 the scale produced,
+// and prices prose at its true ~chars/4.
 func (c *Compactor) count(msgs []llm.Message, lastInputTokens int) int {
 	if lastInputTokens > 0 {
 		return lastInputTokens
 	}
-	return EstimateTokens(llm.MessagesForAPI(msgs)) * 4 / 3
+	return EstimateTokens(llm.MessagesForAPI(msgs))
 }
 
-// EstimateTokens approximates the token footprint of messages (~4 chars/token),
-// counting each block by type (text, thinking text, tool_use name+input, and
-// nested tool_result content). Mirrors claude-code roughTokenCountEstimation
-// (without the 4/3 scale, which count applies).
-func EstimateTokens(msgs []llm.Message) int {
-	chars := 0
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			chars += blockChars(b)
-		}
-	}
-	return chars / 4
-}
-
-// blockChars is the per-block character footprint. A Norma ContentBlock has no
-// image/document type; if one is added, its fixed 2000-token cost (claude-code
-// IMAGE_MAX_TOKEN_SIZE) would be added here.
-func blockChars(b llm.ContentBlock) int {
-	switch b.Type {
-	case llm.BlockText:
-		return len(b.Text)
-	case llm.BlockThinking:
-		return len(b.Thinking)
-	case llm.BlockToolUse:
-		return len(b.Name) + len(b.Input)
-	case llm.BlockToolResult:
-		n := 0
-		for _, cb := range b.Content {
-			n += blockChars(cb)
-		}
-		return n
-	default:
-		return len(b.Text)
-	}
-}
+// EstimateTokens is defined in estimate.go: a content-aware per-block estimate
+// (dense spans at ~3 chars/token, prose at ~4) that replaced the flat chars/4
+// heuristic.
 
 // Pre conditions the history before a model request: MicroCompact to clear stale
 // tool results, then AutoCompact at the threshold (or predictively). Both are
@@ -401,7 +371,11 @@ func reinjectSkills(msgs []llm.Message, tailStart int) []llm.Message {
 	kept := make([]*entry, 0, len(cands))
 	total := 0
 	for _, e := range cands {
-		m := llm.TruncateSkillMessage(e.msg, maxSkillReinjectTokens*4)
+		// Truncate at prose pricing (4 chars/token): skill bodies are markdown
+		// prose and land at the per-skill token cap. Pathological blob-priced
+		// bodies estimate denser by design and are bounded by the total budget
+		// check below.
+		m := llm.TruncateSkillMessage(e.msg, maxSkillReinjectTokens*proseCharsPerToken)
 		t := EstimateTokens([]llm.Message{m})
 		if total+t > maxSkillReinjectTotalTokens {
 			continue // drop this one; a smaller, older skill may still fit
