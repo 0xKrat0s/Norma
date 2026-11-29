@@ -22,6 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing 8s backoff cap. Absent, negative, or unparseable headers fall back to the
   previous exponential ladder. A configured fixed `RetryInterval` is still respected
   for retries without a usable header.
+- `tool`: opt-in connection reuse for WebFetch (`WebFetchConfig.KeepAlive`). When
+  enabled, a shared client pools per-host TCP(+TLS) connections
+  (`MaxIdleConnsPerHost` 8, idle timeout 90s), so fetching many URLs on one host
+  stops re-handshaking per request — ~2.6x faster per repeat fetch in loopback
+  benchmarks. Default (unset) behavior is byte-for-byte unchanged: fresh
+  connection per request on every `DialContext` transport, preserving the
+  proxy-pinning safety contract; only enable with a dialer that is safe to reuse.
+- `compaction`: content-aware token estimation. `EstimateTokens` now classifies
+  text in a single allocation-free pass — high-entropy blob runs (base64/hex,
+  priced at their measured ~1.43 chars/token), structural regions (JSON, minified
+  markup: exactly the legacy chars/3 rate), and prose (chars/4) — replacing the
+  flat chars/4-then-4/3 heuristic. Verified against a real tokenizer (tiktoken
+  o200k_base): prose-heavy transcripts previously over-estimated by ~50% and now
+  land within ~14%, so auto/micro compaction engages ~25% later on typical agent
+  histories; dense base64 payloads were silently under-estimated by ~50% before
+  (a latent prompt-too-long path) and are now estimated 2x above legacy. Dense
+  content is pinned by tests to never estimate below the legacy estimator.
 
 ### Changed
 
