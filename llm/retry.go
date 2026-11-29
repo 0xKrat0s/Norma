@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,12 +18,20 @@ import (
 // partially-streamed assistant output). A mid-stream drop is the caller's to
 // surface. Context cancellation is never retried and interrupts the backoff.
 // Count comes from cfg.retries(), the wait between attempts from
-// cfg.retryDelay() (exponential by default, fixed when Config.RetryInterval is set).
+// cfg.retryDelay() (exponential by default, fixed when Config.RetryInterval is
+// set) — unless the failing response carries a parseable Retry-After header
+// (429/5xx senders do), which is honored in its place (see retryAfterDelay).
 func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeaders func(*http.Request), errPrefix string) (*http.Response, error) {
 	// Rate limit once per logical request (outside the retry loop, so retries do
 	// not consume additional tokens). Shared across all callers of this provider.
 	if err := cfg.limiter.Wait(ctx); err != nil {
 		return nil, err
+	}
+	// NewProvider always sets HTTPClient; a hand-built Config (tests, embedded
+	// callers) gets the default client rather than a nil-pointer panic.
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
 	}
 	retries := cfg.retries()
 	for attempt := 0; ; attempt++ {
@@ -32,7 +41,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		setHeaders(req)
 
-		resp, err := cfg.HTTPClient.Do(req)
+		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
@@ -55,7 +64,13 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		if resp != nil {
 			resp.Body.Close()
 		}
-		if !backoffSleep(ctx, cfg.retryDelay(attempt)) {
+		delay := cfg.retryDelay(attempt)
+		if resp != nil {
+			if d, ok := retryAfterDelay(resp.Header); ok {
+				delay = d
+			}
+		}
+		if !backoffSleep(ctx, delay) {
 			return nil, ctx.Err() // context cancelled during backoff
 		}
 	}
@@ -74,14 +89,45 @@ func isRetryableStatus(code int) bool {
 	return false
 }
 
+// maxBackoff caps a single wait, whether it comes from the exponential ladder
+// or from a server-sent Retry-After header.
+const maxBackoff = 8 * time.Second
+
 // expBackoff is the default retry ladder: 0.5s, 1s, 2s, … capped at 8s. Used
 // whenever the caller did not pin a fixed interval on the Config.
 func expBackoff(attempt int) time.Duration {
 	d := 500 * time.Millisecond * (1 << attempt)
-	if d > 8*time.Second {
-		d = 8 * time.Second
+	if d > maxBackoff {
+		d = maxBackoff
 	}
 	return d
+}
+
+// retryAfterDelay extracts the wait a Retry-After header asks for (RFC 9110
+// allows delta-seconds or an HTTP-date; Anthropic and OpenAI send seconds on
+// 429). The value is clamped to [0, maxBackoff]: an earlier date means "retry
+// now", and a later one cannot stall the caller longer than the ladder's own
+// cap. ok is false when the header is absent or unparseable, leaving the
+// configured retryDelay in charge.
+func retryAfterDelay(h http.Header) (time.Duration, bool) {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0, false
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if n < 0 {
+			return 0, false // invalid per RFC 9110
+		}
+		return min(time.Duration(n)*time.Second, maxBackoff), true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			d = 0
+		}
+		return min(d, maxBackoff), true
+	}
+	return 0, false
 }
 
 // backoffSleep waits d, interruptible by ctx. Returns false if the context was
