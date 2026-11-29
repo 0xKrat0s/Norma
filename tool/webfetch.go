@@ -46,13 +46,26 @@ type WebFetchConfig struct {
 	// clone of http.DefaultTransport (environment proxy, timeouts and HTTP/2 kept)
 	// with only the dialer replaced. On every transport that carries DialContext,
 	// keep-alive is disabled: each request opens a new connection through the
-	// dialer, so a connection dialled for an earlier request is never reused.
+	// dialer, so a connection dialled for an earlier request is never reused —
+	// unless KeepAlive is set, which opts into reusing them (see KeepAlive).
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// KeepAlive opts into connection reuse on transports that carry DialContext.
+	// By default a dialer implies one fresh connection per request (proxy-pinning
+	// safety: no connection survives to be reused through a pinned dialer).
+	// Setting KeepAlive keeps those connections alive and pooled per host, so
+	// sequential fetches to the same host reuse one TCP(+TLS) connection instead
+	// of re-handshaking per request. Only do this with a dialer that is safe to
+	// reuse — a connection dialed for one request may carry later requests to the
+	// same host:port. Without DialContext this field does nothing: connections
+	// are already reused. The direct (no-proxy) retry client keeps the same
+	// setting.
+	KeepAlive bool
 	// DisableDirectRetry, when true, turns off the direct (no-proxy) retry made
 	// after a proxy-caused failure: a fetch that fails through Proxy fails.
 	// When the retry is on, the direct client is built like the primary one
 	// without Proxy or CACert: with DialContext set (and no InsecureTLS) it uses
-	// the http.DefaultTransport clone, keep-alive disabled.
+	// the http.DefaultTransport clone, keep-alive disabled unless KeepAlive is
+	// also set.
 	DisableDirectRetry bool
 }
 
@@ -100,6 +113,7 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 		// timeouts (TLSHandshakeTimeout etc.) and HTTP/2 (ForceAttemptHTTP2) are
 		// kept, and replace only the dialer. Keep-alive is disabled so every
 		// request dials through DialContext; no earlier connection is reused.
+		// KeepAlive opts into pooling instead (applyKeepAlive).
 		tr, ok := http.DefaultTransport.(*http.Transport)
 		if ok {
 			tr = tr.Clone()
@@ -107,12 +121,19 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 			tr = &http.Transport{}
 		}
 		tr.DialContext = cfg.DialContext
-		tr.DisableKeepAlives = true
+		tr.DisableKeepAlives = !cfg.KeepAlive
+		if cfg.KeepAlive {
+			applyKeepAlive(tr)
+		}
 		return &http.Client{Transport: tr, CheckRedirect: cfg.CheckRedirect}
 	}
 	// Proxy / TLS option: dedicated transport. With a dialer set, keep-alive is
-	// disabled so every request dials through DialContext (no connection reuse).
-	tr := &http.Transport{DialContext: cfg.DialContext, DisableKeepAlives: cfg.DialContext != nil}
+	// disabled so every request dials through DialContext (no connection reuse),
+	// unless KeepAlive opts into pooling (applyKeepAlive).
+	tr := &http.Transport{DialContext: cfg.DialContext, DisableKeepAlives: cfg.DialContext != nil && !cfg.KeepAlive}
+	if cfg.DialContext != nil && cfg.KeepAlive {
+		applyKeepAlive(tr)
+	}
 	if cfg.Proxy != "" {
 		if pu, err := url.Parse(cfg.Proxy); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
@@ -137,14 +158,29 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: cfg.CheckRedirect}
 }
 
+// keep-alive pooling, applied only when KeepAlive opts in: enough idle
+// connections per host that a worker fetching many URLs on one target keeps
+// reusing them, and an idle timeout so pinned-dialer connections do not linger
+// forever after the last fetch.
+const (
+	keepAliveMaxIdlePerHost = 8
+	keepAliveIdleTimeout    = 90 * time.Second
+)
+
+func applyKeepAlive(tr *http.Transport) {
+	tr.MaxIdleConnsPerHost = keepAliveMaxIdlePerHost
+	tr.IdleConnTimeout = keepAliveIdleTimeout
+}
+
 // newDirectClient returns the direct (no-proxy) retry client, carrying the same
-// TLS skip, CheckRedirect and DialContext as the primary client. It returns nil
-// when no proxy is configured or DisableDirectRetry is set (no retry is made).
+// TLS skip, CheckRedirect, DialContext and KeepAlive as the primary client. It
+// returns nil when no proxy is configured or DisableDirectRetry is set (no
+// retry is made).
 func newDirectClient(cfg WebFetchConfig) *http.Client {
 	if cfg.Proxy == "" || cfg.DisableDirectRetry {
 		return nil
 	}
-	return newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, CheckRedirect: cfg.CheckRedirect, DialContext: cfg.DialContext})
+	return newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, CheckRedirect: cfg.CheckRedirect, DialContext: cfg.DialContext, KeepAlive: cfg.KeepAlive})
 }
 
 // proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
