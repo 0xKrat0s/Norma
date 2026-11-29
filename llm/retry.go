@@ -25,6 +25,13 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		return nil, err
 	}
 	retries := cfg.retries()
+	// Defensive default: NewProvider wires cfg.HTTPClient, but doStream is also
+	// called with bare Configs (tests, retry probing). A nil client would
+	// panic inside net/http; fall back to the standard client instead.
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -32,7 +39,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		setHeaders(req)
 
-		resp, err := cfg.HTTPClient.Do(req)
+		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
