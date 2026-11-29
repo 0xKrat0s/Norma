@@ -94,7 +94,9 @@ type Config struct {
 	// RetryInterval, when > 0, replaces the exponential backoff between
 	// establishment retries with this FIXED wait. 0 (default) keeps the
 	// 0.5s/1s/2s… ladder capped at 8s. A host that wants a predictable,
-	// operator-set cadence sets both MaxRetries and this.
+	// operator-set cadence sets both MaxRetries and this. A Retry-After
+	// header on the failing response overrides both this and the ladder for
+	// that particular wait (see retryAfterDelay).
 	RetryInterval time.Duration
 	// EmptyResponseRetries bounds how many times a completed-but-EMPTY response
 	// is re-requested (FormatOpenAI only; see emptyResponseRetries). 0 = default
