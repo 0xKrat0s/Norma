@@ -119,13 +119,13 @@ func TestPredictiveOverBoundary(t *testing.T) {
 
 func TestCountPrefersLastInputTokensBranches(t *testing.T) {
 	c := New(Config{ContextWindow: 200000}, nil)
-	msgs := []llm.Message{llm.UserText(strings.Repeat("x", 40))} // est = 40/4=10 → count = 13
+	msgs := []llm.Message{llm.UserText(strings.Repeat("x", 40))} // blob run ≥ 32 → dense: 40/3 = 13
 	if got := c.count(msgs, 999); got != 999 {
 		t.Errorf("positive lastInputTokens should win: got %d", got)
 	}
 	est := c.count(msgs, 0)
-	if est != 10*4/3 {
-		t.Errorf("estimation path: got %d, want %d", est, 10*4/3)
+	if est != 13 { // dense pricing: 40/3
+		t.Errorf("estimation path: got %d, want 13", est)
 	}
 	if neg := c.count(msgs, -5); neg != est {
 		t.Errorf("non-positive lastInputTokens should fall back to estimation: got %d, want %d", neg, est)
@@ -133,7 +133,8 @@ func TestCountPrefersLastInputTokensBranches(t *testing.T) {
 }
 
 // EstimateTokens counts each block by type: text length, thinking length,
-// tool_use name+input, and nested tool_result content; total chars / 4.
+// tool_use name+input, and nested tool_result content; short spans price as
+// prose (chars/4): 1 + 2 + (1+2) + 1 = 7.
 func TestEstimateTokensPerBlock(t *testing.T) {
 	msgs := []llm.Message{
 		llm.UserText("aaaa"), // 4

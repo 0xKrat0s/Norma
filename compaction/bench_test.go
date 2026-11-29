@@ -47,6 +47,22 @@ func BenchmarkEstimateTokens(b *testing.B) {
 	}
 }
 
+// BenchmarkEstimateTokensDense prices a base64/minified-JSON-heavy conversation
+// through the same estimator; classification must not fall back to per-byte
+// regexp scans (zero allocs expected).
+func BenchmarkEstimateTokensDense(b *testing.B) {
+	blob := strings.Repeat("Ab3dEf7hJk9mNp1qRs4tUv6wXy0Bc2dEf", 12) // 408 bytes
+	msg := llm.UserText(`{"results":[` + strings.Repeat(`{"id":1,"hash":"`+blob+`","ok":true},`, 12) + `]}`)
+	msgs := []llm.Message{msg}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := EstimateTokens(msgs); got <= 0 {
+			b.Fatalf("EstimateTokens = %d", got)
+		}
+	}
+}
+
 func BenchmarkPreNoop(b *testing.B) {
 	// Comfortably under every threshold: Pre should just count tokens and
 	// return the conversation unchanged.

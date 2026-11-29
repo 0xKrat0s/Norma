@@ -103,7 +103,9 @@ func TestReinjectSkillsDedupesAndSkipsTail(t *testing.T) {
 }
 
 func TestReinjectSkillsTruncatesToBudget(t *testing.T) {
-	huge := strings.Repeat("z", maxSkillReinjectTokens*4*3) // ~3x the per-skill char cap
+	// ~3x the per-skill char cap of realistic (prose) skill instructions; a
+	// pure blob body would price denser by design (see estimate.go).
+	huge := strings.Repeat("Deploy step: build, tag, push, and promote the release candidate. ", 940)
 	msgs := []llm.Message{
 		llm.SkillInvocationMessage("big", "", huge),
 		bigMsg(llm.RoleUser, 10),
