@@ -251,7 +251,9 @@ type loop struct {
 	// stays on ctx — streams are never cut mid-flight). Derived from ctx, so a parent
 	// cancellation (pause/kill/shutdown) still cancels it. Swapped to ctx once the
 	// wrap-up phase begins, so settlement tools run live, bounded only by settleMaxTurns.
-	// Atomic because the run loop swaps it while in-flight tool goroutines read it.
+// Atomic because the run loop swaps it while in-flight tool goroutines read it.
+	// Equivalent guarantee to upstream BaaRai/Norma ab72477 (RWMutex-guarded
+	// toolCtx + getToolCtx), kept lock-free: reads sit on the hot tool path.
 	toolCtx atomic.Pointer[context.Context]
 	in      QueryInput
 	deps    QueryDeps
